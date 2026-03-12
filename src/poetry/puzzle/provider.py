@@ -22,6 +22,8 @@ from poetry.core.version.markers import AnyMarker
 from poetry.core.version.markers import parse_marker
 from poetry.core.version.markers import union as marker_union
 
+from packaging.utils import canonicalize_name
+
 from poetry.mixology.incompatibility import Incompatibility
 from poetry.mixology.incompatibility_cause import DependencyCauseError
 from poetry.mixology.incompatibility_cause import PythonCauseError
@@ -121,6 +123,7 @@ class Provider:
         *,
         locked: list[Package] | None = None,
         active_root_extras: Collection[NormalizedName] | None = None,
+        prior_packages: dict[NormalizedName, Package] | None = None,
     ) -> None:
         self._package = package
         self._pool = pool
@@ -139,6 +142,10 @@ class Provider:
         self._active_root_extras = (
             frozenset(active_root_extras) if active_root_extras is not None else None
         )
+        # Packages from a prior resolution, keyed by normalized name.
+        # When present, search_for() can return these directly for packages
+        # that are not in use_latest, avoiding redundant pool lookups.
+        self._prior_packages: dict[NormalizedName, Package] = prior_packages or {}
 
         self._explicit_sources: dict[str, str] = {}
         for package in locked or []:
@@ -151,8 +158,34 @@ class Provider:
                 reverse=True,
             )
 
-        self.get_package_from_pool = functools.cache(self._pool.package)
+        self._get_package_from_pool_cached = functools.cache(self._pool.package)
+        self.get_package_from_pool = self._get_package_from_pool
         self._refreshed: set[tuple[str, Version, str | None]] = set()
+
+    def _get_package_from_pool(
+        self,
+        name: str,
+        version: Version,
+        repository_name: str | None = None,
+    ) -> Package:
+        """Fetch a package from the pool, checking prior_packages first.
+
+        Prior packages are fully completed Package objects from a previous
+        solve.  Using them avoids a pool round-trip for metadata that
+        hasn't changed.
+        """
+        if self._prior_packages:
+            normalized = canonicalize_name(name)
+            prior = self._prior_packages.get(normalized)
+            if (
+                prior is not None
+                and prior.version == version
+                and normalized not in self._use_latest
+            ):
+                return prior
+        return self._get_package_from_pool_cached(
+            name, version, repository_name=repository_name
+        )
 
     @property
     def pool(self) -> RepositoryPool:
@@ -298,6 +331,18 @@ class Provider:
         if direct_origin_package and direct_origin_package.satisfies(dependency):
             packages = [direct_origin_package]
             return PackageCollection(dependency, packages)
+
+        # Consult prior resolution: if we have a cached package from a previous
+        # solve that satisfies this dependency and it's not marked for update,
+        # return it directly — skipping the pool lookup entirely.
+        if (
+            self._prior_packages
+            and dependency.name not in self._use_latest
+            and dependency.name in self._prior_packages
+        ):
+            prior = self._prior_packages[dependency.name]
+            if prior.satisfies(dependency):
+                return PackageCollection(dependency, [prior])
 
         packages = self._pool.find_packages(dependency)
 
@@ -481,7 +526,9 @@ class Provider:
                 package.version,
                 dependency.source_name,
             ) in self._refreshed:
-                # circumvent lru_cache to avoid unnecessary refresh
+                # Bypass both prior-packages cache and lru_cache:
+                # this package had a file-list mismatch on a previous
+                # call, so we must hit the pool directly for fresh data.
                 pool_package = self.pool.package(
                     package.pretty_name,
                     package.version,

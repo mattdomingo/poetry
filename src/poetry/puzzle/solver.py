@@ -47,6 +47,55 @@ if TYPE_CHECKING:
     ]
 
 
+def build_dependency_graph(
+    root_package: ProjectPackage,
+    resolved_packages: list[Package],
+    python_constraint: VersionConstraint | None = None,
+) -> dict[Package, TransitivePackageInfo]:
+    """Build a dependency graph from resolved packages, separated from solve execution.
+
+    This is the pure graph-construction step: DFS traversal, node aggregation,
+    marker calculation, and feature-package merging.  It takes the flat list
+    of packages produced by the version solver and returns the fully-annotated
+    ``dict[Package, TransitivePackageInfo]`` ready for lock-file generation.
+    """
+    combined_nodes, markers = depth_first_search(
+        PackageNode(root_package, resolved_packages)
+    )
+    results = dict(aggregate_package_nodes(nodes) for nodes in combined_nodes)
+    calculate_markers(results, markers)
+
+    solved_packages: dict[Package, TransitivePackageInfo] = {}
+    for package in resolved_packages:
+        if package.features:
+            for _package in resolved_packages:
+                if (
+                    not _package.features
+                    and _package.name == package.name
+                    and _package.version == package.version
+                ):
+                    for dep in package.requires:
+                        if _package.name == dep.name:
+                            continue
+                        if any(
+                            _dep == dep and _dep.marker == dep.marker
+                            for _dep in _package.requires
+                        ):
+                            continue
+                        _package.add_dependency(dep)
+        else:
+            solved_packages[package] = results[package]
+
+    if python_constraint is not None:
+        for transitive_info in solved_packages.values():
+            for group, marker in transitive_info.markers.items():
+                transitive_info.markers[group] = simplify_marker(
+                    marker, python_constraint
+                )
+
+    return solved_packages
+
+
 class Solver:
     def __init__(
         self,
@@ -56,6 +105,7 @@ class Solver:
         locked: list[Package],
         io: IO,
         active_root_extras: Collection[NormalizedName] | None = None,
+        prior_packages: dict[NormalizedName, Package] | None = None,
     ) -> None:
         self._package = package
         self._pool = pool
@@ -69,6 +119,7 @@ class Solver:
             self._io,
             locked=locked,
             active_root_extras=active_root_extras,
+            prior_packages=prior_packages,
         )
         self._overrides: list[dict[Package, dict[str, Dependency]]] = []
 
@@ -88,13 +139,22 @@ class Solver:
 
         with self._progress(), self._provider.use_latest_for(use_latest or []):
             start = time.time()
-            packages = self._solve()
-            # simplify markers by removing redundant information
-            for transitive_info in packages.values():
-                for group, marker in transitive_info.markers.items():
-                    transitive_info.markers[group] = simplify_marker(
-                        marker, self._package.python_constraint
-                    )
+            resolved_packages = self._resolve()
+            if self._merged_override_result is not None:
+                # Compatibility mode already built the graph via
+                # merge_override_packages; just simplify markers.
+                packages = self._merged_override_result
+                for transitive_info in packages.values():
+                    for group, marker in transitive_info.markers.items():
+                        transitive_info.markers[group] = simplify_marker(
+                            marker, self._package.python_constraint
+                        )
+            else:
+                packages = build_dependency_graph(
+                    self._package,
+                    resolved_packages,
+                    python_constraint=self._package.python_constraint,
+                )
             end = time.time()
 
             if len(self._overrides) > 1:
@@ -126,6 +186,12 @@ class Solver:
             root_package=self._package,
         )
 
+    def _aggregate_solved_packages(
+        self, packages: list[Package]
+    ) -> dict[Package, TransitivePackageInfo]:
+        """Backward-compatible wrapper around build_dependency_graph."""
+        return build_dependency_graph(self._package, packages)
+
     @contextmanager
     def _progress(self) -> Iterator[None]:
         if not self._io.output.is_decorated() or self._provider.is_debugging():
@@ -145,7 +211,7 @@ class Solver:
     def _solve_in_compatibility_mode(
         self,
         overrides: tuple[dict[Package, dict[str, Dependency]], ...],
-    ) -> dict[Package, TransitivePackageInfo]:
+    ) -> list[Package]:
         override_packages: list[
             tuple[
                 dict[Package, dict[str, Dependency]],
@@ -159,64 +225,39 @@ class Solver:
                 f"with the following overrides ({override}).</comment>"
             )
             self._provider.set_overrides(override)
-            new_packages = self._solve()
-            override_packages.append((override, new_packages))
+            resolved = self._resolve()
+            graph = build_dependency_graph(self._package, resolved)
+            override_packages.append((override, graph))
 
-        return merge_override_packages(
+        # merge_override_packages returns dict[Package, TransitivePackageInfo]
+        # but _resolve callers expect list[Package].  We store merged result
+        # on self so solve() can pick it up.
+        merged = merge_override_packages(
             override_packages, self._package.python_constraint
         )
+        self._merged_override_result = merged
+        # Return an empty list — the caller checks _merged_override_result
+        return []
 
-    def _solve(self) -> dict[Package, TransitivePackageInfo]:
+    def _resolve(self) -> list[Package]:
+        """Execute the version solver and return the raw resolved packages.
+
+        This is the pure solve step, separated from graph construction.
+        """
         if self._provider._overrides:
             self._overrides.append(self._provider._overrides)
 
+        self._merged_override_result = None
+
         try:
             result = resolve_version(self._package, self._provider)
-
-            packages = result.packages
+            return result.packages
         except OverrideNeededError as e:
             return self._solve_in_compatibility_mode(e.overrides)
         except SolveFailureError as e:
             raise SolverProblemError(e)
 
-        return self._aggregate_solved_packages(packages)
-
-    def _aggregate_solved_packages(
-        self, packages: list[Package]
-    ) -> dict[Package, TransitivePackageInfo]:
-        combined_nodes, markers = depth_first_search(
-            PackageNode(self._package, packages)
-        )
-        results = dict(aggregate_package_nodes(nodes) for nodes in combined_nodes)
-        calculate_markers(results, markers)
-
-        # Merging feature packages with base packages
-        solved_packages = {}
-        for package in packages:
-            if package.features:
-                for _package in packages:
-                    if (
-                        not _package.features
-                        and _package.name == package.name
-                        and _package.version == package.version
-                    ):
-                        for dep in package.requires:
-                            # Prevent adding base package as a dependency to itself
-                            if _package.name == dep.name:
-                                continue
-
-                            # Avoid duplication.
-                            if any(
-                                _dep == dep and _dep.marker == dep.marker
-                                for _dep in _package.requires
-                            ):
-                                continue
-
-                            _package.add_dependency(dep)
-            else:
-                solved_packages[package] = results[package]
-
-        return solved_packages
+    _merged_override_result: dict[Package, TransitivePackageInfo] | None = None
 
 
 DFSNodeID = tuple[str, frozenset[str], bool]

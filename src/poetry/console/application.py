@@ -617,6 +617,7 @@ class Application(BaseApplication):
             poetry.config,
             disable_cache=poetry.disable_cache,
             build_constraints=poetry.build_constraints,
+            resolution_session=poetry.resolution_session,
         )
         command.set_installer(installer)
 

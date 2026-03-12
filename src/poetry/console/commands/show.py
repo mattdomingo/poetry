@@ -265,23 +265,23 @@ lists all packages available."""
 
         from cleo.io.null_io import NullIO
 
-        from poetry.puzzle.solver import Solver
         from poetry.repositories.installed_repository import InstalledRepository
         from poetry.repositories.repository_pool import RepositoryPool
         from poetry.utils.helpers import get_package_version_display_string
 
         locked_packages = locked_repository.packages
         pool = RepositoryPool.from_packages(locked_packages, self.poetry.config)
-        solver = Solver(
+        session = self.poetry.resolution_session
+        transaction, _ = session.resolve(
             root,
-            pool=pool,
-            installed=[],
-            locked=locked_packages,
-            io=NullIO(),
+            pool,
+            [],
+            locked_packages,
+            NullIO(),
+            env=self.env,
+            load_deferred=False,
         )
-        solver.provider.load_deferred(False)
-        with solver.use_environment(self.env):
-            ops = solver.solve().calculate_operations()
+        ops = transaction.calculate_operations()
 
         required_locked_packages = {op.package for op in ops if not op.skipped}
 
