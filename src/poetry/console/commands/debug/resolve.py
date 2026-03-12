@@ -47,7 +47,6 @@ class DebugResolveCommand(InitCommand):
         from poetry.core.packages.project_package import ProjectPackage
 
         from poetry.factory import Factory
-        from poetry.puzzle.solver import Solver
         from poetry.repositories.repository import Repository
         from poetry.repositories.repository_pool import RepositoryPool
         from poetry.utils.env import EnvManager
@@ -88,10 +87,10 @@ class DebugResolveCommand(InitCommand):
         )
 
         pool = self.poetry.pool
+        session = self.poetry.resolution_session
 
-        solver = Solver(package, pool, [], [], self.io)
-
-        ops = solver.solve().calculate_operations()
+        transaction, _ = session.resolve(package, pool, [], [], self.io)
+        ops = transaction.calculate_operations()
 
         self.line("")
         self.line("Resolution results:")
@@ -126,9 +125,10 @@ class DebugResolveCommand(InitCommand):
 
             pool.add_repository(locked_repository)
 
-            solver = Solver(package, pool, [], [], NullIO())
-            with solver.use_environment(env):
-                ops = solver.solve().calculate_operations()
+            transaction, _ = session.resolve(
+                package, pool, [], [], NullIO(), env=env
+            )
+            ops = transaction.calculate_operations()
 
         for op in ops:
             if self.option("install") and op.skipped:

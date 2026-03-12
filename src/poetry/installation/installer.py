@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from poetry.installation.operations.operation import Operation
     from poetry.packages import Locker
     from poetry.packages.transitive_package_info import TransitivePackageInfo
+    from poetry.puzzle.resolution_session import ResolutionSession
     from poetry.utils.env import Env
 
 
@@ -46,6 +47,7 @@ class Installer:
         disable_cache: bool = False,
         *,
         build_constraints: Mapping[NormalizedName, list[Dependency]] | None = None,
+        resolution_session: ResolutionSession | None = None,
     ) -> None:
         self._io = io
         self._env = env
@@ -53,6 +55,7 @@ class Installer:
         self._locker = locker
         self._pool = pool
         self._config = config
+        self._resolution_session = resolution_session
 
         self._dry_run = False
         self._requires_synchronization = False
@@ -189,13 +192,6 @@ class Installer:
                 raise ValueError(f"Extra [{extra}] is not specified.")
 
         locked_repository = self._locker.locked_repository()
-        solver = Solver(
-            self._package,
-            self._pool,
-            locked_repository.packages,
-            locked_repository.packages,
-            self._io,
-        )
 
         # Always re-solve directory dependencies, otherwise we can't determine
         # if anything has changed (and the lock file contains an invalid version).
@@ -203,10 +199,31 @@ class Installer:
             p.name for p in locked_repository.packages if p.source_type == "directory"
         ]
 
-        with solver.provider.use_source_root(
-            source_root=self._env.path.joinpath("src")
-        ):
-            solved_packages = solver.solve(use_latest=use_latest).get_solved_packages()
+        if self._resolution_session is not None:
+            transaction, _ = self._resolution_session.resolve(
+                self._package,
+                self._pool,
+                locked_repository.packages,
+                locked_repository.packages,
+                self._io,
+                use_latest=use_latest,
+                source_root=self._env.path.joinpath("src"),
+            )
+            solved_packages = transaction.get_solved_packages()
+        else:
+            solver = Solver(
+                self._package,
+                self._pool,
+                locked_repository.packages,
+                locked_repository.packages,
+                self._io,
+            )
+            with solver.provider.use_source_root(
+                source_root=self._env.path.joinpath("src")
+            ):
+                solved_packages = solver.solve(
+                    use_latest=use_latest
+                ).get_solved_packages()
 
         self._write_lock_file(solved_packages, force=True)
 
@@ -236,20 +253,32 @@ class Installer:
                     raise ValueError(f"Extra [{extra}] is not specified.")
 
             self._io.write_line("<info>Updating dependencies</>")
-            solver = Solver(
-                self._package,
-                self._pool,
-                self._installed_repository.packages,
-                locked_repository.packages,
-                self._io,
-            )
 
-            with solver.provider.use_source_root(
-                source_root=self._env.path.joinpath("src")
-            ):
-                solved_packages = solver.solve(
-                    use_latest=self._whitelist
-                ).get_solved_packages()
+            if self._resolution_session is not None:
+                transaction, _ = self._resolution_session.resolve(
+                    self._package,
+                    self._pool,
+                    self._installed_repository.packages,
+                    locked_repository.packages,
+                    self._io,
+                    use_latest=self._whitelist,
+                    source_root=self._env.path.joinpath("src"),
+                )
+                solved_packages = transaction.get_solved_packages()
+            else:
+                solver = Solver(
+                    self._package,
+                    self._pool,
+                    self._installed_repository.packages,
+                    locked_repository.packages,
+                    self._io,
+                )
+                with solver.provider.use_source_root(
+                    source_root=self._env.path.joinpath("src")
+                ):
+                    solved_packages = solver.solve(
+                        use_latest=self._whitelist
+                    ).get_solved_packages()
 
             if not self.executor.enabled:
                 # If we are only in lock mode, no need to go any further
@@ -308,20 +337,33 @@ class Installer:
             packages = lockfile_repo.packages + locked_repository.packages
             pool = RepositoryPool.from_packages(packages, self._config)
 
-            solver = Solver(
-                root,
-                pool,
-                self._installed_repository.packages,
-                locked_repository.packages,
-                NullIO(),
-                active_root_extras=self._extras,
-            )
-            # Everything is resolved at this point, so we no longer need
-            # to load deferred dependencies (i.e. VCS, URL and path dependencies)
-            solver.provider.load_deferred(False)
+            if self._resolution_session is not None:
+                transaction, _ = self._resolution_session.resolve(
+                    root,
+                    pool,
+                    self._installed_repository.packages,
+                    locked_repository.packages,
+                    NullIO(),
+                    use_latest=self._whitelist,
+                    active_root_extras=self._extras,
+                    env=self._env,
+                    load_deferred=False,
+                )
+            else:
+                solver = Solver(
+                    root,
+                    pool,
+                    self._installed_repository.packages,
+                    locked_repository.packages,
+                    NullIO(),
+                    active_root_extras=self._extras,
+                )
+                # Everything is resolved at this point, so we no longer need
+                # to load deferred dependencies (i.e. VCS, URL and path dependencies)
+                solver.provider.load_deferred(False)
 
-            with solver.use_environment(self._env):
-                transaction = solver.solve(use_latest=self._whitelist)
+                with solver.use_environment(self._env):
+                    transaction = solver.solve(use_latest=self._whitelist)
 
         else:
             if self._groups is None:

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from poetry.config.config import Config
     from poetry.packages.locker import Locker
     from poetry.plugins.plugin_manager import PluginManager
+    from poetry.puzzle.resolution_session import ResolutionSession
     from poetry.repositories.repository_pool import RepositoryPool
     from poetry.toml import TOMLFile
 
@@ -50,6 +51,7 @@ class Poetry(BasePoetry):
         self._plugin_manager: PluginManager | None = None
         self._disable_cache = disable_cache
         self._build_constraints = build_constraints or {}
+        self._resolution_session: ResolutionSession | None = None
 
     @property
     def pyproject(self) -> PyProjectTOML:
@@ -79,6 +81,15 @@ class Poetry(BasePoetry):
     @property
     def build_constraints(self) -> Mapping[NormalizedName, list[Dependency]]:
         return self._build_constraints
+
+    @property
+    def resolution_session(self) -> ResolutionSession:
+        """Lazy-initialized session that persists across commands in the same process."""
+        if self._resolution_session is None:
+            from poetry.puzzle.resolution_session import ResolutionSession
+
+            self._resolution_session = ResolutionSession()
+        return self._resolution_session
 
     def set_locker(self, locker: Locker) -> Poetry:
         self._locker = locker
