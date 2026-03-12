@@ -174,6 +174,7 @@ class VersionSolver:
         Finds a set of dependencies that match the root package's constraints,
         or raises an error if no such set is available.
         """
+        self._provider.build_graph()
         start = time.time()
         root_dependency = Dependency(self._root.name, self._root.version)
         root_dependency.is_root = True
@@ -512,7 +513,11 @@ class VersionSolver:
             if package.is_root():
                 relevant_dependencies = package.all_requires
             else:
-                if preference != Preference.LOCKED and not package.is_direct_origin():
+                if (
+                    not self._provider.has_prepared_graph
+                    and preference != Preference.LOCKED
+                    and not package.is_direct_origin()
+                ):
                     # We have to get the package from the pool,
                     # otherwise `requires` will be empty.
                     #

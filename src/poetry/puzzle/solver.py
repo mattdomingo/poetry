@@ -18,8 +18,9 @@ from poetry.mixology.failure import SolveFailureError
 from poetry.packages.transitive_package_info import TransitivePackageInfo
 from poetry.puzzle.exceptions import OverrideNeededError
 from poetry.puzzle.exceptions import SolverProblemError
+from poetry.puzzle.provider import GraphView
 from poetry.puzzle.provider import Indicator
-from poetry.puzzle.provider import Provider
+from poetry.puzzle.session import ResolutionSession
 
 
 if TYPE_CHECKING:
@@ -56,14 +57,16 @@ class Solver:
         locked: list[Package],
         io: IO,
         active_root_extras: Collection[NormalizedName] | None = None,
+        resolution_session: ResolutionSession | None = None,
     ) -> None:
         self._package = package
         self._pool = pool
         self._installed_packages = installed
         self._locked_packages = locked
         self._io = io
+        self._resolution_session = resolution_session or ResolutionSession()
 
-        self._provider = Provider(
+        self._provider = self._resolution_session.graph_view(
             self._package,
             self._pool,
             self._io,
@@ -73,7 +76,7 @@ class Solver:
         self._overrides: list[dict[Package, dict[str, Dependency]]] = []
 
     @property
-    def provider(self) -> Provider:
+    def provider(self) -> GraphView:
         return self._provider
 
     @contextmanager
@@ -192,6 +195,11 @@ class Solver:
 
         # Merging feature packages with base packages
         solved_packages = {}
+        merged_packages = {
+            package: self._clone_package_with_dependencies(package, package.requires)
+            for package in packages
+            if not package.features
+        }
         for package in packages:
             if package.features:
                 for _package in packages:
@@ -205,18 +213,58 @@ class Solver:
                             if _package.name == dep.name:
                                 continue
 
-                            # Avoid duplication.
-                            if any(
-                                _dep == dep and _dep.marker == dep.marker
-                                for _dep in _package.requires
-                            ):
-                                continue
-
-                            _package.add_dependency(dep)
+                            merged_packages[_package] = self._merge_feature_dependency(
+                                merged_packages[_package], dep
+                            )
             else:
-                solved_packages[package] = results[package]
+                solved_packages[merged_packages[package]] = results[package]
 
         return solved_packages
+
+    def _merge_feature_dependency(
+        self, package: Package, dependency: Dependency
+    ) -> Package:
+        existing_index = next(
+            (
+                index
+                for index, existing in enumerate(package.requires)
+                if existing == dependency
+            ),
+            None,
+        )
+        if existing_index is None:
+            return self._clone_package_with_dependencies(
+                package, [*package.requires, dependency]
+            )
+
+        existing_dependency = package.requires[existing_index]
+        if existing_dependency.marker == dependency.marker:
+            return package
+
+        if existing_dependency.is_optional() and dependency.is_optional():
+            return self._clone_package_with_dependencies(
+                package, [*package.requires, dependency]
+            )
+
+        merged_dependency = existing_dependency.clone()
+        merged_dependency.marker = existing_dependency.marker.union(dependency.marker)
+        merged_dependency._in_extras = list(
+            dict.fromkeys([*existing_dependency.in_extras, *dependency.in_extras])
+        )
+
+        dependencies = list(package.requires)
+        dependencies[existing_index] = merged_dependency
+
+        return self._clone_package_with_dependencies(package, dependencies)
+
+    def _clone_package_with_dependencies(
+        self, package: Package, dependencies: Sequence[Dependency]
+    ) -> Package:
+        cloned_package = package.with_dependency_groups([], only=True)
+        for dependency in dependencies:
+            cloned_package.add_dependency(dependency.clone())
+
+        return cloned_package
 
 
 DFSNodeID = tuple[str, frozenset[str], bool]

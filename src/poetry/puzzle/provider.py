@@ -17,6 +17,7 @@ from cleo.ui.progress_indicator import ProgressIndicator
 from poetry.core.constraints.version import EmptyConstraint
 from poetry.core.constraints.version import Version
 from poetry.core.constraints.version import VersionRange
+from poetry.core.packages.dependency import Dependency
 from poetry.core.packages.utils.utils import get_python_constraint_from_marker
 from poetry.core.version.markers import AnyMarker
 from poetry.core.version.markers import parse_marker
@@ -30,6 +31,9 @@ from poetry.packages import DependencyPackage
 from poetry.packages.direct_origin import DirectOrigin
 from poetry.packages.package_collection import PackageCollection
 from poetry.puzzle.exceptions import OverrideNeededError
+from poetry.puzzle.session import PreparedDependencyGraph
+from poetry.puzzle.session import PreparedPackage
+from poetry.puzzle.session import ResolutionSession
 from poetry.repositories.repository_pool import Priority
 
 
@@ -108,7 +112,7 @@ class Indicator(ProgressIndicator):
         return f"{elapsed:.1f}s"
 
 
-class Provider:
+class GraphView:
     UNSAFE_PACKAGES: ClassVar[set[str]] = set()
 
     def __init__(
@@ -119,9 +123,12 @@ class Provider:
         *,
         locked: list[Package] | None = None,
         active_root_extras: Collection[NormalizedName] | None = None,
+        session: ResolutionSession | None = None,
     ) -> None:
         self._package = package
         self._pool = pool
+        self._session = session or ResolutionSession()
+        self._graph_store = self._session.dependency_graph_store
         self._direct_origin = DirectOrigin(self._pool.artifact_cache)
         self._io = io
         self._env: Env | None = None
@@ -137,6 +144,7 @@ class Provider:
         self._active_root_extras = (
             frozenset(active_root_extras) if active_root_extras is not None else None
         )
+        self._prepared_graph: PreparedDependencyGraph | None = None
 
         self._explicit_sources: dict[str, str] = {}
         for package in locked or []:
@@ -149,12 +157,17 @@ class Provider:
                 reverse=True,
             )
 
-        self.get_package_from_pool = functools.cache(self._pool.package)
-        self._refreshed: set[tuple[str, Version, str | None]] = set()
-
     @property
     def pool(self) -> RepositoryPool:
         return self._pool
+
+    @property
+    def session(self) -> ResolutionSession:
+        return self._session
+
+    @property
+    def has_prepared_graph(self) -> bool:
+        return self._prepared_graph is not None
 
     @property
     def use_latest(self) -> Collection[NormalizedName]:
@@ -179,29 +192,37 @@ class Provider:
     def is_debugging(self) -> bool:
         return self._is_debugging
 
+    def _invalidate_graph(self) -> None:
+        self._prepared_graph = None
+
     def set_overrides(self, overrides: dict[Package, dict[str, Dependency]]) -> None:
         self._overrides = overrides
+        self._invalidate_graph()
         self.__dict__.pop("_python_constraint", None)
         self.__dict__.pop("_overrides_marker_intersection", None)
 
     def load_deferred(self, load_deferred: bool) -> None:
         self._load_deferred = load_deferred
+        self._invalidate_graph()
 
     @contextmanager
     def use_source_root(self, source_root: Path) -> Iterator[Provider]:
         original_source_root = self._source_root
         self._source_root = source_root
+        self._invalidate_graph()
 
         try:
             yield self
         finally:
             self._source_root = original_source_root
+            self._invalidate_graph()
 
     @contextmanager
     def use_environment(self, env: Env) -> Iterator[Provider]:
         original_python_constraint = self._package_python_constraint
 
         self._env = env
+        self._invalidate_graph()
         # We use the stable version here to improve support of environments of Python pre-release
         # versions, e.g. Python 3.14rc2. Without using the stable version here, a dependency with
         # a marker like `python_version >= "3.14"` would not be installed.
@@ -214,15 +235,289 @@ class Provider:
         finally:
             self._env = None
             self._package_python_constraint = original_python_constraint
+            self._invalidate_graph()
 
     @contextmanager
     def use_latest_for(self, names: Collection[NormalizedName]) -> Iterator[Provider]:
         self._use_latest = names
+        self._invalidate_graph()
 
         try:
             yield self
         finally:
             self._use_latest = []
+            self._invalidate_graph()
+
+    def get_package_from_pool(
+        self,
+        name: str,
+        version: Version,
+        repository_name: str | None = None,
+    ) -> Package:
+        return self._graph_store.get_pool_package(
+            self._pool,
+            name,
+            version,
+            repository_name=repository_name,
+        )
+
+    def _dependency_search_key(
+        self, dependency: Dependency
+    ) -> tuple[str, str | None, str | None, str | None, str | None]:
+        return (
+            dependency.name,
+            dependency.source_type,
+            dependency.source_url,
+            dependency.source_reference,
+            dependency.source_subdirectory,
+        )
+
+    def _prepared_package_key(
+        self, dependency_package: DependencyPackage
+    ) -> tuple[str, ...]:
+        dependency = dependency_package.dependency
+        package = dependency_package.package
+
+        if package.is_root():
+            package_key = ("root", package.pretty_name)
+        else:
+            base_package = package.without_features() if package.features else package
+            package_key = self._graph_store.template_key(
+                DependencyPackage(dependency, base_package)
+            )
+
+        return package_key + (
+            str(dependency.marker),
+            str(dependency.transitive_marker),
+            str(dependency.python_constraint),
+            str(dependency.is_root),
+        )
+
+    def _load_search_package(self, dependency_package: DependencyPackage) -> Package:
+        package = dependency_package.package
+        dependency = dependency_package.dependency
+
+        if package.is_direct_origin():
+            return package.clone()
+
+        loaded_package = package.clone()
+        for repository_name in (dependency.source_name, package.source_reference):
+            try:
+                loaded_package = self.get_package_from_pool(
+                    package.pretty_name,
+                    package.version,
+                    repository_name=repository_name,
+                )
+            except Exception:
+                continue
+            else:
+                break
+
+        return loaded_package
+
+    def _search_result_package_key(self, package: Package) -> tuple[str, ...]:
+        return (
+            package.pretty_name,
+            package.version.text,
+            package.source_type or "",
+            package.source_url or "",
+            package.source_reference or "",
+            package.source_resolved_reference or "",
+            package.source_subdirectory or "",
+            self._graph_store.files_fingerprint(package.files),
+            str(bool(package.develop)),
+        )
+
+    def _merge_search_packages(
+        self,
+        packages: Iterable[Package],
+        additional_packages: Iterable[Package],
+    ) -> tuple[Package, ...]:
+        merged_packages = {
+            self._search_result_package_key(package): package
+            for package in packages
+        }
+        for package in additional_packages:
+            merged_packages[self._search_result_package_key(package)] = package
+
+        return tuple(merged_packages.values())
+
+    def _filter_search_results(
+        self, dependency: Dependency, packages: Iterable[Package]
+    ) -> list[Package]:
+        allowed_packages = []
+        ignored_pre_release_packages = []
+        allow_prereleases = dependency.allows_prereleases()
+
+        for package in packages:
+            if not package.satisfies(dependency):
+                continue
+
+            if package.yanked and not isinstance(dependency.constraint, Version):
+                continue
+
+            if (
+                package.is_prerelease()
+                and not allow_prereleases
+                and not package.is_direct_origin()
+            ):
+                ignored_pre_release_packages.append(package)
+                continue
+
+            allowed_packages.append(package)
+
+        filtered_packages = (
+            allowed_packages
+            if allow_prereleases is False
+            else allowed_packages or ignored_pre_release_packages
+        )
+        filtered_packages.sort(
+            key=lambda package: (
+                not package.yanked,
+                not package.is_prerelease() and not dependency.allows_prereleases(),
+                package.version,
+            ),
+            reverse=True,
+        )
+
+        return filtered_packages
+
+    def _graph_key(self) -> str:
+        """Return a stable fingerprint for everything that shapes the prepared graph.
+
+        We key on structural inputs rather than object identity so equivalent
+        pools can reuse the same graph, while changes to markers, extras,
+        overrides, locks, or repository contents force a rebuild.
+        """
+
+        overrides = [
+            {
+                "package": self._graph_store.package_fingerprint(package),
+                "dependencies": {
+                    name: self._graph_store.dependency_fingerprint(dependency)
+                    for name, dependency in sorted(dependencies.items())
+                },
+            }
+            for package, dependencies in sorted(
+                self._overrides.items(),
+                key=lambda item: self._graph_store.package_fingerprint(item[0]),
+            )
+        ]
+        locked_packages = [
+            self._graph_store.package_fingerprint(dependency_package.package)
+            for dependency_packages in self._locked.values()
+            for dependency_package in dependency_packages
+        ]
+
+        return self._graph_store.payload_fingerprint(
+            {
+                "root": self._graph_store.package_fingerprint(self._package),
+                "pool": self._graph_store.pool_fingerprint(self._pool),
+                "locked": sorted(locked_packages),
+                "active_root_extras": sorted(self._active_root_extras or []),
+                "use_latest": sorted(self._use_latest),
+                "load_deferred": self._load_deferred,
+                "source_root": str(self._source_root) if self._source_root else "",
+                "env_marker_env": (
+                    dict(self._env.marker_env) if self._env is not None else None
+                ),
+                "package_python_constraint": str(self._package_python_constraint),
+                "python_constraint": str(self._python_constraint),
+                "overrides_marker_intersection": str(
+                    self._overrides_marker_intersection
+                ),
+                "overrides": overrides,
+            }
+        )
+
+    def build_graph(self) -> PreparedDependencyGraph:
+        """Build or reuse the prepared dependency graph for this solve context.
+
+        This is the "graph construction" phase of resolution. We eagerly
+        materialize packages, candidate search spaces, and incompatibilities up
+        front so mixology's solve loop can operate on prepared data instead of
+        lazily reaching back into the pool during propagation.
+        """
+
+        if self._prepared_graph is not None:
+            return self._prepared_graph
+
+        self._prepared_graph = self._graph_store.get_prepared_graph(
+            self._graph_key(),
+            self._build_prepared_graph,
+        )
+        return self._prepared_graph
+
+    def _build_prepared_graph(self) -> PreparedDependencyGraph:
+        graph = PreparedDependencyGraph()
+        root_dependency = Dependency(self._package.name, self._package.version)
+        root_dependency.is_root = True
+        self._prepare_package(
+            DependencyPackage(root_dependency, self._package),
+            graph,
+            set(),
+        )
+        return graph
+
+    def _prepare_package(
+        self,
+        dependency_package: DependencyPackage,
+        graph: PreparedDependencyGraph,
+        visiting: set[tuple[str, ...]],
+    ) -> None:
+        key = self._prepared_package_key(dependency_package)
+        if key in graph.packages or key in visiting:
+            return
+
+        visiting.add(key)
+
+        prepared_dependency_package = self._materialize_package(dependency_package)
+        graph.packages[key] = PreparedPackage(
+            dependency_package=prepared_dependency_package,
+            incompatibilities=tuple(
+                self._incompatibilities_for_materialized(prepared_dependency_package)
+            ),
+        )
+
+        package = prepared_dependency_package.package
+        dependencies = package.all_requires if package.is_root() else package.requires
+
+        for dependency in dependencies:
+            locked = self.get_locked(dependency)
+            base_dependency = (
+                dependency.without_features() if dependency.features else dependency
+            )
+            search_key = self._dependency_search_key(base_dependency)
+
+            if dependency.is_direct_origin() and locked is not None:
+                graph.search_results[search_key] = self._merge_search_packages(
+                    graph.search_results.get(search_key, ()),
+                    (locked.package.clone(),),
+                )
+                self._prepare_package(locked, graph, visiting)
+                continue
+
+            base_candidates = self._search_for_candidates(base_dependency)
+            search_packages = tuple(
+                self._load_search_package(candidate) for candidate in base_candidates
+            )
+            graph.search_results[search_key] = self._merge_search_packages(
+                graph.search_results.get(search_key, ()),
+                search_packages,
+            )
+
+            if locked is None:
+                locked = self.get_locked(dependency)
+
+            if locked is not None:
+                self._prepare_package(locked, graph, visiting)
+
+            candidates = PackageCollection(dependency, search_packages)
+
+            for candidate in candidates:
+                self._prepare_package(candidate, graph, visiting)
+
+        visiting.remove(key)
 
     @staticmethod
     def validate_package_for_dependency(
@@ -274,6 +569,33 @@ class Provider:
         return package
 
     def search_for(self, dependency: Dependency) -> list[DependencyPackage]:
+        if dependency.is_root:
+            return PackageCollection(dependency, [self._package])
+
+        if self._prepared_graph is None:
+            return self._search_for_candidates(dependency)
+
+        base_dependency = (
+            dependency.without_features() if dependency.features else dependency
+        )
+        key = self._dependency_search_key(base_dependency)
+        try:
+            packages = self._prepared_graph.search_results[key]
+        except KeyError:
+            self._graph_store.record_search_fallback()
+            logger.debug(
+                "Prepared dependency graph missing candidates for %s; falling back"
+                " to live candidate search.",
+                base_dependency,
+            )
+            return self._search_for_candidates(dependency)
+
+        return PackageCollection(
+            dependency,
+            self._filter_search_results(base_dependency, packages),
+        )
+
+    def _search_for_candidates(self, dependency: Dependency) -> list[DependencyPackage]:
         """
         Search for the specifications that match the given dependency.
 
@@ -398,6 +720,28 @@ class Provider:
     def incompatibilities_for(
         self, dependency_package: DependencyPackage
     ) -> list[Incompatibility]:
+        if self._prepared_graph is None:
+            return self._incompatibilities_for_materialized(dependency_package)
+
+        key = self._prepared_package_key(dependency_package)
+        try:
+            prepared = self._prepared_graph.packages[key]
+        except KeyError:
+            self._graph_store.record_incompatibility_fallback()
+            logger.debug(
+                "Prepared dependency graph missing package node for %s; falling back"
+                " to live incompatibility materialization.",
+                dependency_package,
+            )
+            return self._incompatibilities_for_materialized(
+                self._materialize_package(dependency_package)
+            )
+
+        return list(prepared.incompatibilities)
+
+    def _incompatibilities_for_materialized(
+        self, dependency_package: DependencyPackage
+    ) -> list[Incompatibility]:
         """
         Returns incompatibilities that encapsulate a given package's dependencies,
         or that it can't be safely selected.
@@ -453,78 +797,36 @@ class Provider:
     def complete_package(
         self, dependency_package: DependencyPackage
     ) -> DependencyPackage:
-        package = dependency_package.package
+        if self._prepared_graph is None:
+            return self._materialize_package(dependency_package)
+
+        key = self._prepared_package_key(dependency_package)
+        try:
+            prepared = self._prepared_graph.packages[key]
+        except KeyError:
+            self._graph_store.record_complete_fallback()
+            logger.debug(
+                "Prepared dependency graph missing package node for %s; falling back"
+                " to live package materialization.",
+                dependency_package,
+            )
+            return self._materialize_package(dependency_package)
+
         dependency = dependency_package.dependency
+        package = prepared.dependency_package.package.clone()
+        return DependencyPackage(dependency, package)
 
-        if package.is_root():
-            dependency_package = dependency_package.clone()
-            package = dependency_package.package
-            dependency = dependency_package.dependency
-            requires = package.all_requires
-        elif package.is_direct_origin():
-            requires = package.requires
-        else:
-            if (
-                package.pretty_name,
-                package.version,
-                dependency.source_name,
-            ) in self._refreshed:
-                # circumvent lru_cache to avoid unnecessary refresh
-                pool_package = self.pool.package(
-                    package.pretty_name,
-                    package.version,
-                    repository_name=dependency.source_name,
-                )
-            else:
-                pool_package = self.get_package_from_pool(
-                    package.pretty_name,
-                    package.version,
-                    repository_name=dependency.source_name,
-                )
-            if package.files and sorted(
-                package.files, key=lambda f: f["file"]
-            ) != sorted(pool_package.files, key=lambda f: f["file"]):
-                # This happens if additional artifacts are uploaded later. Either our own cache
-                # is outdated or the lockfile has been created with an outdated cache.
-                # Refresh to cover the first case. (It does not hurt much in the second case.)
-                pool_package = self.pool.refresh(pool_package)
-                self._refreshed.add(
-                    (package.pretty_name, package.version, dependency.source_name)
-                )
-            dependency_package = DependencyPackage(dependency, pool_package)
-
-            package = dependency_package.package
-            dependency = dependency_package.dependency
-            requires = package.requires
-
-        found_extras = set()
-        optional_dependencies = set()
+    def _materialize_package(
+        self, dependency_package: DependencyPackage
+    ) -> DependencyPackage:
+        dependency = dependency_package.dependency
+        template = self._graph_store.get_template(self, dependency_package)
+        package = template.package.clone()
+        dependency_package = DependencyPackage(dependency, package)
         _dependencies = []
 
-        if dependency.extras:
-            # Find all the optional dependencies that are wanted - taking care to allow
-            # for self-referential extras.
-            stack = sorted(dependency.extras)
-            while stack:
-                extra = stack.pop()
-                if extra in found_extras:
-                    continue
-                found_extras.add(extra)
-
-                extra_dependencies = package.extras.get(extra, [])
-                for extra_dependency in extra_dependencies:
-                    if extra_dependency.name == dependency.name:
-                        stack += sorted(extra_dependency.extras)
-                    else:
-                        optional_dependencies.add(extra_dependency.name)
-
-            # If some extras/features were required, we need to add a special dependency
-            # representing the base package to the current package.
-
-            dependency_package = dependency_package.with_features(dependency.extras)
-            package = dependency_package.package
-            dependency = dependency_package.dependency
-            new_dependency = package.without_features().to_dependency()
+        if template.base_dependency is not None:
+            new_dependency = template.base_dependency.clone()
             new_dependency.marker = dependency.marker
 
             # When adding dependency foo[extra] -> foo, preserve foo's source, if it's
@@ -535,11 +837,8 @@ class Provider:
 
             _dependencies.append(new_dependency)
 
-        for dep in requires:
+        for dep in (raw_dependency.clone() for raw_dependency in template.raw_dependencies):
             if not self._python_constraint.allows_any(dep.python_constraint):
-                continue
-
-            if dep.name in self.UNSAFE_PACKAGES:
                 continue
 
             if self._env:
@@ -550,12 +849,6 @@ class Provider:
                 )
                 if not dep.marker.validate(marker_values):
                     continue
-
-            if not package.is_root() and (
-                (dep.is_optional() and dep.name not in optional_dependencies)
-                or (dep.in_extras and not set(dep.in_extras).intersection(found_extras))
-            ):
-                continue
 
             # For normal dependency resolution, we have to make sure that root extras
             # are represented in the markers. This is required to identify mutually
@@ -630,7 +923,9 @@ class Provider:
 
             if len(duplicates_by_extras) == 1:
                 active_extras = (
-                    self._active_root_extras if package.is_root() else found_extras
+                    self._active_root_extras
+                    if package.is_root()
+                    else template.found_extras
                 )
                 deps = self._resolve_overlapping_markers(package, deps, active_extras)
             else:
@@ -1040,3 +1335,7 @@ class Provider:
             )
             result["extra"] = set(extras)
         return result
+
+
+class Provider(GraphView):
+    pass

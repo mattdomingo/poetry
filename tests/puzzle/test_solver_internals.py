@@ -197,6 +197,26 @@ def test_propagate_markers_with_extra(package: ProjectPackage, solver: Solver) -
     assert tm(result[d]) == {"main": 'sys_platform == "win32"'}
 
 
+def test_merge_feature_dependencies_unions_matching_markers(
+    package: ProjectPackage, solver: Solver
+) -> None:
+    a_foo = Package("a", "1", features=["foo"])
+    a = Package("a", "1")
+    b = Package("b", "1")
+    package.add_dependency(dep("a", extras=["foo"]))
+    a_foo.add_dependency(dep("a"))
+    a_foo.add_dependency(dep("b", 'extra == "foo"'))
+    a.add_dependency(dep("b", 'sys_platform != "linux"'))
+
+    packages = [package, a_foo, a, b]
+    result = solver._aggregate_solved_packages(packages)
+    merged_a = next(package for package in result if package.name == "a")
+
+    assert len(result) == len(packages) - 1
+    assert len(merged_a.requires) == 1
+    assert str(merged_a.requires[0].marker) == 'sys_platform != "linux" or extra == "foo"'
+
+
 def test_propagate_markers_with_root_extra(
     package: ProjectPackage, solver: Solver
 ) -> None:

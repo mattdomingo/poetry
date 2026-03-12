@@ -149,6 +149,7 @@ def command_tester_factory(
                 poetry.locker,
                 poetry.pool,
                 poetry.config,
+                resolution_session=poetry.resolution_session,
                 executor=executor
                 or TestExecutor(env, poetry.pool, poetry.config, tester.io),
             )

@@ -271,6 +271,7 @@ lists all packages available."""
             installed=[],
             locked=locked_packages,
             io=NullIO(),
+            resolution_session=self.poetry.resolution_session,
         )
         solver.provider.load_deferred(False)
         with solver.use_environment(self.env):

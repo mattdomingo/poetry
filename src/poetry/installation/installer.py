@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from poetry.installation.operations.operation import Operation
     from poetry.packages import Locker
     from poetry.packages.transitive_package_info import TransitivePackageInfo
+    from poetry.puzzle.session import ResolutionSession
     from poetry.utils.env import Env
 
 
@@ -46,6 +47,7 @@ class Installer:
         disable_cache: bool = False,
         *,
         build_constraints: Mapping[NormalizedName, list[Dependency]] | None = None,
+        resolution_session: ResolutionSession | None = None,
     ) -> None:
         self._io = io
         self._env = env
@@ -53,6 +55,7 @@ class Installer:
         self._locker = locker
         self._pool = pool
         self._config = config
+        self._resolution_session = resolution_session
 
         self._dry_run = False
         self._requires_synchronization = False
@@ -195,6 +198,7 @@ class Installer:
             locked_repository.packages,
             locked_repository.packages,
             self._io,
+            resolution_session=self._resolution_session,
         )
 
         # Always re-solve directory dependencies, otherwise we can't determine
@@ -242,6 +246,7 @@ class Installer:
                 self._installed_repository.packages,
                 locked_repository.packages,
                 self._io,
+                resolution_session=self._resolution_session,
             )
 
             with solver.provider.use_source_root(
@@ -315,6 +320,7 @@ class Installer:
                 locked_repository.packages,
                 NullIO(),
                 active_root_extras=self._extras,
+                resolution_session=self._resolution_session,
             )
             # Everything is resolved at this point, so we no longer need
             # to load deferred dependencies (i.e. VCS, URL and path dependencies)

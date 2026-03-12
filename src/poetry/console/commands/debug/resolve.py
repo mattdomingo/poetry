@@ -89,7 +89,14 @@ class DebugResolveCommand(InitCommand):
 
         pool = self.poetry.pool
 
-        solver = Solver(package, pool, [], [], self.io)
+        solver = Solver(
+            package,
+            pool,
+            [],
+            [],
+            self.io,
+            resolution_session=self.poetry.resolution_session,
+        )
 
         ops = solver.solve().calculate_operations()
 
@@ -126,7 +133,14 @@ class DebugResolveCommand(InitCommand):
 
             pool.add_repository(locked_repository)
 
-            solver = Solver(package, pool, [], [], NullIO())
+            solver = Solver(
+                package,
+                pool,
+                [],
+                [],
+                NullIO(),
+                resolution_session=self.poetry.resolution_session,
+            )
             with solver.use_environment(env):
                 ops = solver.solve().calculate_operations()
 

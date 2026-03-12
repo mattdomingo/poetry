@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from poetry.config.config import Config
     from poetry.packages.locker import Locker
     from poetry.plugins.plugin_manager import PluginManager
+    from poetry.puzzle.session import ResolutionSession
     from poetry.repositories.repository_pool import RepositoryPool
     from poetry.toml import TOMLFile
 
@@ -50,6 +51,7 @@ class Poetry(BasePoetry):
         self._plugin_manager: PluginManager | None = None
         self._disable_cache = disable_cache
         self._build_constraints = build_constraints or {}
+        self._resolution_session: ResolutionSession | None = None
 
     @property
     def pyproject(self) -> PyProjectTOML:
@@ -80,6 +82,15 @@ class Poetry(BasePoetry):
     def build_constraints(self) -> Mapping[NormalizedName, list[Dependency]]:
         return self._build_constraints
 
+    @property
+    def resolution_session(self) -> ResolutionSession:
+        from poetry.puzzle.session import ResolutionSession
+
+        if self._resolution_session is None:
+            self._resolution_session = ResolutionSession()
+
+        return self._resolution_session
+
     def set_locker(self, locker: Locker) -> Poetry:
         self._locker = locker
 
@@ -87,11 +98,18 @@ class Poetry(BasePoetry):
 
     def set_pool(self, pool: RepositoryPool) -> Poetry:
         self._pool = pool
+        self._resolution_session = None
 
         return self
 
     def set_config(self, config: Config) -> Poetry:
         self._config = config
+        self._resolution_session = None
+
+        return self
+
+    def set_resolution_session(self, resolution_session: ResolutionSession) -> Poetry:
+        self._resolution_session = resolution_session
 
         return self
 
